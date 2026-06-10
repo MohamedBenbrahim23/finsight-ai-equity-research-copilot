@@ -22,11 +22,13 @@ The file is organized as: helpers -> render_* section functions -> main().
 import html
 import os
 import re
+from datetime import datetime
 
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
+import rag
 from agent import AgentError, run_research
 from report import split_report_sections
 from tools import get_price_history
@@ -59,6 +61,25 @@ def get_research(ticker, model):
 @st.cache_data(ttl=900, show_spinner=False)
 def get_history(ticker, period):
     return get_price_history(ticker, period)
+
+
+# RAG caching: embeddings/analysis are billed, so cache by content. Keyed by the
+# extracted text (and source/model), never by API keys.
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_extract(file_name, file_bytes):
+    return rag.extract_text_from_upload(file_name, file_bytes)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_analyze(text, source_label, filing_type, filing_date, model):
+    return rag.analyze_filing(
+        text, source_label, filing_type=filing_type, filing_date=filing_date, model=model
+    )
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_fetch_sec(ticker, filing_type):
+    return rag.fetch_latest_sec_filing(ticker, filing_type)
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +203,20 @@ def env_flags():
 
 def _set_ticker(value):
     st.session_state.ticker_input = value
+
+
+def _refresh_data(ticker):
+    """Clear cached market/news data and regenerate the current ticker's brief."""
+    get_research.clear()
+    get_history.clear()
+    ticker = (ticker or "").strip().upper()
+    if st.session_state.get("result") and ticker and os.getenv("OPENAI_API_KEY"):
+        try:
+            with st.spinner(f"Refreshing live data for {ticker}…"):
+                st.session_state["result"] = get_research(ticker, os.getenv("OPENAI_MODEL") or None)
+        except Exception as exc:  # never crash on refresh
+            st.error(f"Refresh failed: {exc}")
+    st.toast("Cleared cached market & news data.")
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +370,9 @@ def render_sidebar():
         for col, example in zip(chip_cols, EXAMPLE_TICKERS):
             col.button(example, key=f"chip_{example}", width="stretch",
                        on_click=_set_ticker, args=(example,))
+
+        if st.button("Refresh data", width="stretch", help="Clear cached market/news data and re-fetch"):
+            _refresh_data(ticker)
 
         st.divider()
         st.markdown("#### Model / Settings")
@@ -604,13 +642,19 @@ def render_reliability_checks(result):
     price, fin = td.get("get_stock_price", {}), td.get("get_financials", {})
     news, rate = td.get("get_news", {}), td.get("get_analyst_ratings", {})
 
+    try:
+        price_history_ok = not get_history(result.ticker, "6mo").empty
+    except Exception:
+        price_history_ok = False
+
     checks = [
         ("Price data retrieved", isinstance(price, dict) and not _has_error(price)
          and _val(price, "current_price") != NA),
         ("Financial metrics retrieved", isinstance(fin, dict) and not _has_error(fin)),
         ("Recent news retrieved", bool(isinstance(news, dict) and news.get("articles"))),
         ("Analyst sentiment retrieved", isinstance(rate, dict) and not _has_error(rate)),
-        ("Final report generated", bool(result.report and "No report" not in result.report)),
+        ("Price history retrieved", price_history_ok),
+        ("Main AI report generated", bool(result.report and "No report" not in result.report)),
     ]
     items = "".join(
         f"<div class='check {'ok' if ok else 'no'}'><span class='dot'></span>{esc(label)}"
@@ -620,19 +664,251 @@ def render_reliability_checks(result):
     st.markdown(f"<div class='checks'>{items}</div>", unsafe_allow_html=True)
 
 
-def render_sources_method(result):
+def render_sources_method(result=None, rag_result=None):
     with st.expander("Data sources and method", expanded=False):
-        st.markdown(
-            "- **yfinance** — price, financials, analyst data, and price history\n"
-            "- **NewsAPI** — recent headlines (filtered for relevance)\n"
-            "- **OpenAI** — structured reasoning and report synthesis via tool-calling\n"
-            f"- **Model used** — `{result.model}`\n"
-            f"- **Generated at** — {result.generated_at}"
-        )
+        lines = [
+            "- **yfinance** — price, financials, analyst data, and price history",
+            "- **NewsAPI** — recent headlines (filtered for relevance)",
+            "- **OpenAI** — structured reasoning and report synthesis via tool-calling",
+            "- **OpenAI embeddings** — `text-embedding-3-small` for filing retrieval (RAG)",
+        ]
+        if rag_result is not None and getattr(rag_result, "source_label", ""):
+            lines.append(f"- **SEC filing** — {rag_result.source_label}")
+        if result is not None:
+            lines.append(f"- **Model used** — `{result.model}`")
+            lines.append(f"- **Generated at** — {result.generated_at}")
+        elif rag_result is not None:
+            lines.append(f"- **Model used** — `{rag_result.model}`")
+        st.markdown("\n".join(lines))
         st.caption(
-            "The AI-generated brief is based on fetched data. Users should verify important "
-            "information from official filings and trusted financial sources."
+            "Outputs are based on fetched/retrieved data. Users should verify important "
+            "information against original SEC filings and trusted financial sources."
         )
+
+
+# ---------------------------------------------------------------------------
+# Filing-Based Risk Analysis (RAG)
+# ---------------------------------------------------------------------------
+def render_rag_section(default_ticker):
+    section_title("Filing-Based Risk Analysis")
+    st.caption(
+        "This section uses retrieval-augmented generation to analyze SEC filing text and "
+        "summarize risks using only retrieved source context."
+    )
+
+    model = os.getenv("OPENAI_MODEL") or None
+    mode = st.radio(
+        "Mode", ["Upload filing", "Fetch latest SEC filing (beta)"],
+        horizontal=True, key="rag_mode", label_visibility="collapsed",
+    )
+
+    if mode == "Upload filing":
+        uploaded = st.file_uploader(
+            "Upload a 10-K / 10-Q as .txt, .md, or .pdf", type=["txt", "md", "pdf"], key="rag_upload"
+        )
+        if st.button("Analyze Uploaded Filing", type="primary", key="rag_btn_upload"):
+            if uploaded is None:
+                st.warning("Please upload a filing file first.")
+            elif not os.getenv("OPENAI_API_KEY"):
+                st.error("OPENAI_API_KEY is not set. Add it to your .env file.")
+            else:
+                with st.spinner("Extracting, chunking, embedding, and analyzing the filing…"):
+                    try:
+                        text = cached_extract(uploaded.name, uploaded.getvalue())
+                        if not text or not text.strip():
+                            st.session_state.pop("rag_result", None)
+                            st.error("No readable text was found in the uploaded file.")
+                        else:
+                            st.session_state["rag_result"] = cached_analyze(
+                                text, f"Uploaded file: {uploaded.name}", None, None, model
+                            )
+                    except rag.RagError as exc:
+                        st.session_state.pop("rag_result", None)
+                        st.error(str(exc))
+                    except Exception as exc:
+                        st.session_state.pop("rag_result", None)
+                        st.error(f"Could not analyze the filing: {exc}")
+    else:
+        col1, col2 = st.columns([2, 1])
+        sec_ticker = col1.text_input("Ticker", value=default_ticker or "AAPL", key="rag_ticker").strip().upper()
+        filing_type = col2.selectbox("Filing type", ["10-K", "10-Q"], key="rag_ftype")
+        st.caption("Beta — fetches from SEC EDGAR. If it fails or times out, use Upload mode.")
+        if st.button("Fetch and Analyze Latest SEC Filing", type="primary", key="rag_btn_sec"):
+            if not sec_ticker:
+                st.warning("Please enter a ticker.")
+            elif not os.getenv("OPENAI_API_KEY"):
+                st.error("OPENAI_API_KEY is not set. Add it to your .env file.")
+            else:
+                with st.spinner(f"Fetching latest {filing_type} for {sec_ticker} from SEC EDGAR…"):
+                    try:
+                        text, meta = cached_fetch_sec(sec_ticker, filing_type)
+                        if not text:
+                            st.session_state.pop("rag_result", None)
+                            st.error(f"{meta.get('error', 'SEC retrieval failed.')} Try Upload mode instead.")
+                        else:
+                            st.session_state["rag_result"] = cached_analyze(
+                                text, meta["source_label"], meta["filing_type"], meta["filing_date"], model
+                            )
+                    except Exception as exc:
+                        st.session_state.pop("rag_result", None)
+                        st.error(f"SEC retrieval failed: {exc}. Try Upload mode instead.")
+
+    rag_result = st.session_state.get("rag_result")
+    if rag_result is not None:
+        st.write("")
+        render_rag_results(rag_result)
+
+
+def _source_kind(from_risk_section):
+    return "Risk Factors section" if from_risk_section else "broad filing text"
+
+
+def _render_rag_badge(rag_result):
+    """Show whether the analysis isolated Item 1A or fell back to broad text."""
+    if rag_result.risk_section_found:
+        style = "background:#e7f6ec;color:#15803d;border:1px solid #bbe3c6;"
+        text = "● Risk Factors section detected"
+    else:
+        style = "background:#fff7ed;color:#b45309;border:1px solid #f5d9a8;"
+        text = "● Fallback: broad filing search"
+    st.markdown(
+        f"<span style='{style}padding:3px 11px;border-radius:999px;font-size:.78rem;"
+        f"font-weight:600;'>{text}</span>",
+        unsafe_allow_html=True,
+    )
+
+
+def render_rag_results(rag_result):
+    _render_rag_badge(rag_result)
+    meta_bits = [
+        f"**Filing type:** {rag_result.filing_type}",
+        f"**Filing date:** {rag_result.filing_date}",
+        f"**Chunks:** {rag_result.num_chunks_retrieved} retrieved / {rag_result.num_chunks_created} created",
+    ]
+    st.caption("  ·  ".join(meta_bits))
+    if rag_result.source_label:
+        st.caption(f"Source: {rag_result.source_label}")
+
+    if rag_result.error and not rag_result.risks:
+        st.warning(f"Risk analysis unavailable: {rag_result.error}")
+        st.write("")
+        render_rag_reliability_checks(rag_result)
+        return
+
+    st.markdown("**Key risks from filing**")
+    if not rag_result.risks:
+        st.info("No clearly supported risks were found in the retrieved sections.")
+    for i, risk in enumerate(rag_result.risks, 1):
+        with st.container(border=True):
+            st.markdown(f"**{i}. {esc(risk['title'])}**")
+            if risk.get("explanation"):
+                st.write(risk["explanation"])
+            snippet = risk.get("snippet")
+            if snippet:
+                label = f"Source snippet · chunk #{risk.get('chunk_id', '?')}"
+                if risk.get("score") is not None:
+                    label += f" · relevance {risk['score']:.2f}"
+                label += f" · {_source_kind(risk.get('from_risk_section'))}"
+                with st.expander(label):
+                    _render_snippet(snippet)
+
+    render_source_snippets(rag_result)
+    st.info(
+        "This section is generated only from retrieved filing chunks. Always verify important "
+        "information against the original SEC filing."
+    )
+    st.write("")
+    render_rag_reliability_checks(rag_result)
+
+
+def _render_snippet(text):
+    st.markdown(
+        "<div style='background:#f8fafc;border-left:3px solid #cbd5e1;padding:9px 13px;"
+        "border-radius:6px;color:#475569;font-size:.85rem;white-space:pre-wrap;'>"
+        f"{esc(text)}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def render_source_snippets(rag_result):
+    chunks = rag_result.chunks_used or []
+    if not chunks:
+        return
+    with st.expander(f"Retrieved filing context ({len(chunks)} chunks)"):
+        for chunk in chunks:
+            score = chunk.get("score")
+            header = f"**Chunk #{chunk.get('id')}**"
+            if score is not None:
+                header += f"  ·  relevance {score:.2f}"
+            header += f"  ·  {_source_kind(chunk.get('from_risk_section'))}"
+            st.markdown(header)
+            _render_snippet(chunk.get("text", "")[:1500])
+            st.write("")
+
+
+def render_rag_reliability_checks(rag_result):
+    section_title("Filing RAG Reliability Checks", "based on the retrieval pipeline")
+    checks = rag_result.checks or {}
+    labels = [
+        ("Filing text loaded", checks.get("filing_text_loaded")),
+        ("Filing chunks created", checks.get("chunks_created")),
+        ("Embeddings created", checks.get("embeddings_created")),
+        ("Relevant chunks retrieved", checks.get("chunks_retrieved")),
+        ("Filing risk analysis generated", checks.get("risk_analysis_generated")),
+    ]
+    items = "".join(
+        f"<div class='check {'ok' if ok else 'no'}'><span class='dot'></span>{esc(label)}"
+        f"<span class='mark'>{'Yes' if ok else 'No'}</span></div>"
+        for label, ok in labels
+    )
+    st.markdown(f"<div class='checks'>{items}</div>", unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# Export (combined markdown: research brief + filing risk analysis)
+# ---------------------------------------------------------------------------
+def build_export_markdown(result, rag_result):
+    timestamp = result.generated_at if result else datetime.now().strftime("%Y-%m-%d %H:%M")
+    parts = [f"_Generated by FinSight AI — {timestamp}_\n"]
+
+    if result:
+        parts.append(result.report)
+
+    if rag_result is not None and rag_result.risks:
+        scope = "Item 1A Risk Factors section" if rag_result.risk_section_found else "broad filing text (fallback)"
+        parts.append("\n\n---\n\n# Filing-Based Risk Analysis\n")
+        parts.append(
+            f"- Filing type: {rag_result.filing_type}\n"
+            f"- Filing date: {rag_result.filing_date}\n"
+            f"- Analysis scope: {scope}\n"
+            f"- Chunks: {rag_result.num_chunks_retrieved} retrieved / {rag_result.num_chunks_created} created\n"
+            f"- Source: {rag_result.source_label or 'N/A'}\n"
+            f"- Model: {rag_result.model}\n"
+        )
+        parts.append(f"\n_{rag_result.note}_\n")
+        for i, risk in enumerate(rag_result.risks, 1):
+            parts.append(f"\n## {i}. {risk['title']}\n\n{risk['explanation']}\n")
+            if risk.get("snippet"):
+                parts.append(f"\n> Source (chunk #{risk.get('chunk_id')}): {risk['snippet']}\n")
+
+    parts.append("\n\n---\n\n_Educational research support only. Not financial advice._\n")
+    return "\n".join(parts)
+
+
+def render_export(result, rag_result):
+    section_title("Export")
+    markdown = build_export_markdown(result, rag_result)
+    if result:
+        file_name = f"{result.ticker}_research_brief.md"
+    else:
+        file_name = "filing_risk_analysis.md"
+    st.download_button(
+        "Download report (.md)",
+        data=markdown,
+        file_name=file_name,
+        mime="text/markdown",
+        help="Includes the research brief and (if generated) the filing-based risk analysis.",
+    )
 
 
 def render_footer():
@@ -643,7 +919,7 @@ def render_footer():
     )
 
 
-def render_dashboard(result, show_raw, show_sources):
+def render_dashboard(result, show_raw):
     td = result.tool_data or {}
     price = td.get("get_stock_price", {})
     fin = td.get("get_financials", {})
@@ -652,16 +928,6 @@ def render_dashboard(result, show_raw, show_sources):
     sections = split_report_sections(result.report)
 
     render_summary_bar(result, price, rate)
-    _, dl = st.columns([4, 1])
-    with dl:
-        st.download_button(
-            "Download research brief",
-            data=result.report,
-            file_name=f"{result.ticker}_research_brief.md",
-            mime="text/markdown",
-            width="stretch",
-        )
-
     st.write("")
     render_metrics_cards(price, fin)
     st.write("")
@@ -677,9 +943,6 @@ def render_dashboard(result, show_raw, show_sources):
     st.write("")
     render_reliability_checks(result)
 
-    if show_sources:
-        st.write("")
-        render_sources_method(result)
     if show_raw:
         with st.expander("View full AI-generated report", expanded=False):
             st.markdown(result.report)
@@ -717,7 +980,18 @@ def main():
     if result is None:
         render_empty_state()
     else:
-        render_dashboard(result, show_raw, show_sources)
+        render_dashboard(result, show_raw)
+
+    st.divider()
+    render_rag_section(ticker)
+
+    rag_result = st.session_state.get("rag_result")
+    if show_sources and (result or rag_result):
+        st.write("")
+        render_sources_method(result, rag_result)
+    if result or rag_result:
+        st.write("")
+        render_export(result, rag_result)
 
     render_footer()
 

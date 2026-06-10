@@ -1,8 +1,9 @@
 # 📈 FinSight AI — Equity Research Copilot
 
 AI-powered equity research briefs using live market data, financial metrics,
-recent news, analyst sentiment, and tool-calling. FinSight AI runs as a polished
-**Streamlit dashboard** and a **command-line tool**, sharing one backend.
+recent news, analyst sentiment, tool-calling, and **retrieval-augmented
+generation (RAG) over SEC filings**. FinSight AI runs as a polished **Streamlit
+dashboard** and a **command-line tool**, sharing one backend.
 
 ```bash
 streamlit run app.py      # web dashboard (FinSight AI — Equity Research Copilot)
@@ -11,94 +12,147 @@ python main.py AAPL        # terminal brief (AI Stock Research Agent)
 
 > ⚠️ **Educational research support only. Not financial advice.** FinSight AI
 > never tells you to buy, sell, or hold, and it does not predict prices. It
-> organizes real data into a balanced brief (bull case, bear case, analyst
-> sentiment, neutral verdict).
+> organizes real data into a balanced, source-grounded brief.
 
 ---
 
 ## 1. Overview
 
-Enter a ticker, click **Generate Research Brief**, and get an organized research
-dashboard. An LLM uses **tool calling** to gather data from yfinance and NewsAPI,
-then writes a structured, neutral brief. The dashboard pairs the AI's narrative
-with reliable, straight-from-source numbers so metrics are never misquoted.
+Enter a ticker and FinSight AI uses **tool calling** to gather live data
+(yfinance, NewsAPI), then writes a neutral, analyst-style brief. Separately, the
+**Filing-Based Risk Analysis** feature uses **RAG** to read an SEC filing
+(uploaded or fetched from EDGAR) and surface the most material risks — grounded
+**only** in retrieved filing text, with source citations.
 
-## 2. Features
+## 2. Main features
 
-- **Polished dashboard** — dark "finance terminal" summary header, card-based
-  metrics, modern typography, and a clean light theme (no default-Streamlit look).
-- **Interactive price chart** — 1M / 3M / 6M / 1Y Plotly chart from yfinance
-  history, color-coded up/down.
-- **Agentic tool calling** — the LLM decides which of four tools to call; order
-  is *not* hardcoded.
-- **Live market data** (yfinance): price, day change, 52-week range, volume,
-  market cap, P/E, EPS, revenue (TTM), profit margin, debt/equity — properly
-  formatted (`$312.24`, `$836.65B`, `33.94%`).
-- **Relevance-filtered news** (NewsAPI): a precise query (`"JPMorgan Chase" OR
-  JPM`) plus filtering, so unrelated headlines are dropped rather than padded in.
-- **Analyst sentiment**: buy/hold/sell cards, average price target, consensus,
-  and a compact bar chart.
-- **Source transparency** — a "Data sources and method" panel listing every data
-  source, the model used, and the generation timestamp.
-- **AI reliability checks** — a pass/fail panel showing which data the agent
-  actually retrieved (price, financials, news, sentiment, final report).
-- **Markdown export** — download the full brief as `TICKER_research_brief.md`.
-- **Sidebar controls** — ticker input, quick-pick tickers, current model, and
-  display toggles (raw report / data sources).
-- **CLI** (Rich): the same brief as styled terminal panels.
-- **Graceful degradation** — missing data shows `N/A`/friendly fallbacks; one
-  failing source never crashes the app.
-- **Caching** — repeated lookups of the same ticker reuse results (15-min TTL).
-  No API keys are ever part of a cache key.
+- **Agentic tool calling** — the LLM decides which of four data tools to call.
+- **Polished dashboard** — dark summary header, card metrics, Plotly price chart
+  (1M/3M/6M/1Y), relevance-filtered news cards, analyst sentiment, bull/bear
+  cases, neutral verdict.
+- **Filing-Based Risk Analysis (RAG)** — ingest → clean → chunk → embed →
+  retrieve → grounded risk extraction, with source snippets and citations.
+  Two modes: **Upload filing** (.txt/.md/.pdf) and **Fetch latest SEC filing**
+  (10-K / 10-Q from EDGAR).
+- **Source & method transparency** — every data source, the model, and the
+  generation timestamp.
+- **AI reliability checks** — pass/fail for both the brief pipeline and the RAG
+  pipeline (filing loaded, chunks created, embeddings created, chunks retrieved,
+  analysis generated).
+- **Combined markdown export** — research brief + filing risk analysis + source
+  snippets + timestamp + disclaimer.
+- **Refresh data** — clears cached market/news data and regenerates.
+- **CLI** — the same brief as styled Rich terminal panels.
+- **Graceful degradation** — missing data shows `N/A`; one failing source never
+  crashes the app.
 
-## 3. Tech stack
+## 3. AI engineering skills demonstrated
 
-| Concern | Choice |
-|---|---|
-| Language | Python 3.12+ |
-| LLM / agent | OpenAI Python SDK + Chat Completions tool calling |
-| Web UI | Streamlit + custom CSS + Plotly |
-| Terminal UI | Rich |
-| Market data | yfinance |
-| News | NewsAPI (`newsapi-python`) |
-| Data | pandas |
-| Secrets | python-dotenv (`.env`) |
+- **LLM tool calling / function calling** with a multi-round agent loop.
+- **Structured outputs** (JSON) for grounded, parseable risk extraction.
+- **Retrieval-Augmented Generation**: chunking, **OpenAI embeddings**, vector
+  similarity retrieval (NumPy cosine), and context-grounded synthesis.
+- **Source-grounded analysis** with citations and anti-hallucination prompting.
+- **Financial data integration** (yfinance, NewsAPI, SEC EDGAR).
+- **Product/dashboard engineering** (Streamlit, custom CSS, Plotly).
+- **Responsible AI**: neutral, non-advisory framing and transparent reliability
+  checks.
 
-## 4. Project structure
+## 4. Tool-calling architecture (the research brief)
 
-```text
-stock-agent/
-├── app.py                 # Streamlit web app (FinSight AI)
-├── main.py                # CLI entry point
-├── agent.py               # Agent loop: run_research() + run_agent() wrapper
-├── tools.py               # Data tools (price, financials, news, ratings, history)
-├── prompts.py             # System prompt, report template, user prompt
-├── report.py              # Rich terminal rendering + shared section parser
-├── .streamlit/config.toml # App theme (committed; not secrets)
-├── .env.example
-├── .gitignore
-├── requirements.txt
-└── README.md
+See [`agent.py`](agent.py):
+
+1. Send a system prompt (neutral senior analyst; must call all four tools), a
+   user prompt (the ticker), and the **tool schemas**.
+2. The model requests tools (e.g. `get_stock_price("AAPL")`).
+3. The app executes them in [`tools.py`](tools.py) (yfinance / NewsAPI) and feeds
+   results back.
+4. Loop until the model writes the brief (a `MAX_TOOL_ROUNDS` cap prevents
+   infinite loops). `run_research()` returns the markdown report **and** the raw
+   tool data; the CLI uses the `run_agent()` wrapper (markdown only).
+
+## 5. RAG architecture (filing-based risk analysis)
+
+See [`rag.py`](rag.py) — a deliberately simple, explainable pipeline (no
+persistent vector DB):
+
+```
+filing text → clean → TARGET "Item 1A. Risk Factors" (fallback: broad text)
+            → chunk (1200 chars, 200 overlap)
+            → embed chunks (OpenAI text-embedding-3-small)
+            → retrieve top-k by NumPy cosine similarity (risk-oriented query)
+            → grounded risk extraction (OpenAI, JSON, cite chunk ids)
+            → RagResult (risks + source snippets + metadata + reliability flags)
 ```
 
----
+### Smart SEC targeting (Item 1A. Risk Factors)
 
-## 5. Setup
+Before chunking, `extract_risk_factors_section()` tries to isolate the filing's
+actual risk disclosure:
+
+- **10-K**: locate `Item 1A. Risk Factors` and bound it at the next heading
+  (`Item 1B` / `Item 1C` / `Item 2`).
+- **10-Q**: locate the Part II `Item 1A` risk update where present.
+- It ignores the table-of-contents duplicate and *cross-references* (e.g.
+  "see Item 1A … on pages 9-31"), and applies a plausibility check: a span that
+  is too short (a TOC fragment) or implausibly long (an over-captured "wrapper"
+  filing) is rejected.
+
+**Why this matters:** isolating Item 1A *before* any length cap means a very
+long filing's risk disclosure is never truncated away, and retrieval runs over
+focused risk text instead of the whole document — which materially improves
+grounding and relevance. Examples from live filings: Apple's 10-K (~222K chars)
+narrows to its ~68K Risk Factors section; JPMorgan's 10-K (~1.43M chars) narrows
+to its ~112K Risk Factors section.
+
+**Fallback:** if the section can't be confidently isolated, the app analyzes the
+broad filing text instead and clearly labels it **"Fallback: broad filing
+search"** (vs **"Risk Factors section detected"**). Each source snippet is also
+tagged as coming from the *Risk Factors section* or *broad filing text*, and the
+result metadata records filing type/date, whether the section was found, chunks
+created/retrieved, and whether fallback was used.
+
+The extraction prompt enforces: *use only the retrieved filing context; if a
+claim isn't supported, say it's not available; do not invent risks; no buy/sell
+advice.* Each risk cites the supporting chunk so the UI can show the snippet.
+
+## 6. Run the CLI
 
 ```bash
-# 1) Virtual environment
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1        # Windows PowerShell
-# source .venv/bin/activate          # macOS / Linux
-
-# 2) Dependencies
-pip install -r requirements.txt
-
-# 3) Environment file
-cp .env.example .env                 # Windows: Copy-Item .env.example .env
+python main.py AAPL
+python main.py JPM --verbose      # show each tool call
 ```
 
-## 6. Environment variables
+## 7. Run the Streamlit app
+
+```bash
+streamlit run app.py
+```
+
+Open the printed URL (default <http://localhost:8501>), pick a ticker in the
+sidebar (or a quick-pick chip), and click **Generate Research Brief**.
+
+## 8. Use filing upload RAG
+
+1. Scroll to **Filing-Based Risk Analysis** and choose **Upload filing**.
+2. Upload a `.txt`, `.md`, or `.pdf` SEC filing (e.g. a 10-K).
+3. Click **Analyze Uploaded Filing**.
+4. Review the key risks, expand source snippets, and check the RAG reliability
+   panel.
+
+> Tip: try a small `.txt` first. PDFs are parsed with PyMuPDF.
+
+## 9. Use automatic SEC retrieval (beta)
+
+1. In **Filing-Based Risk Analysis**, choose **Fetch latest SEC filing (beta)**.
+2. Enter a ticker and pick **10-K** or **10-Q**.
+3. Click **Fetch and Analyze Latest SEC Filing**.
+
+This pulls the latest filing from SEC EDGAR (ticker → CIK → submissions → primary
+document), extracts text, and runs the same RAG pipeline. If EDGAR is slow or a
+document is unavailable, fall back to Upload mode.
+
+## 10. Environment variables
 
 Create a `.env` file in the project root:
 
@@ -110,109 +164,65 @@ OPENAI_MODEL=gpt-4.1-mini
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `OPENAI_API_KEY` | ✅ Yes | Powers the AI agent. <https://platform.openai.com/api-keys> |
-| `NEWS_API_KEY` | Optional | Enables news. Free key at <https://newsapi.org/register>. Without it, news shows as unavailable. |
+| `OPENAI_API_KEY` | ✅ Yes | Powers the agent, embeddings, and RAG. |
+| `NEWS_API_KEY` | Optional | Enables news (free key at newsapi.org). |
 | `OPENAI_MODEL` | Optional | Defaults to `gpt-4.1-mini`. |
 
-> 🔐 **Never commit `.env`.** It holds your secret keys and is already in
-> `.gitignore`. Commit only `.env.example`.
+> 🔐 **Never commit `.env`.** It's already in `.gitignore`. Commit only
+> `.env.example`.
 
----
+## 11. Responsible AI / not financial advice
 
-## 7. Usage
+- No buy/sell/hold recommendations and no price predictions.
+- The brief presents balanced bull/bear cases and a neutral verdict.
+- RAG risks are grounded only in retrieved filing chunks, with citations and an
+  explicit "verify against the original filing" note.
+- Transparency panels show data sources, the model, and reliability checks.
 
-### Web app
+Market data may be delayed or incomplete. Always verify against original SEC
+filings and trusted sources, and consult a licensed professional.
 
-```bash
-streamlit run app.py
+## 12. Project structure
+
+```text
+stock-agent/
+├── app.py                 # Streamlit web app (FinSight AI)
+├── main.py                # CLI entry point
+├── agent.py               # Tool-calling agent loop
+├── tools.py               # Data tools (price, financials, news, ratings, history)
+├── rag.py                 # SEC-filing RAG pipeline + EDGAR retrieval
+├── prompts.py             # System prompt, report template
+├── report.py              # Rich terminal rendering + shared section parser
+├── .streamlit/config.toml # App theme
+├── .env.example
+├── requirements.txt
+└── README.md
 ```
 
-Open the printed URL (default <http://localhost:8501>), pick a ticker in the
-sidebar (or a quick-pick chip), and click **Generate Research Brief**.
+## 13. Screenshots
 
-### Command line
-
-```bash
-python main.py AAPL
-python main.py JPM
-python main.py TSLA --verbose       # show each tool call
-python main.py NVDA --model gpt-4.1
-```
-
----
-
-## 8. Screenshots
-
-> _Add screenshots here for GitHub / LinkedIn._
+> _Add screenshots for GitHub / LinkedIn._
 
 | View | Placeholder |
 |---|---|
-| Dashboard hero + summary bar | `docs/screenshot-hero.png` |
-| Key metrics + price chart | `docs/screenshot-metrics-chart.png` |
+| Dashboard hero + summary | `docs/screenshot-hero.png` |
+| Metrics + price chart | `docs/screenshot-metrics-chart.png` |
 | Bull/bear + verdict | `docs/screenshot-verdict.png` |
+| Filing-based risk analysis (RAG) | `docs/screenshot-rag.png` |
 
-<!--
-![Dashboard hero](docs/screenshot-hero.png)
-![Metrics and chart](docs/screenshot-metrics-chart.png)
-![Bull/bear and verdict](docs/screenshot-verdict.png)
--->
+## 14. Future improvements
 
----
-
-## 9. How the AI agent works
-
-The "agent" is a controlled tool-calling loop (see [`agent.py`](agent.py)):
-
-1. **Setup.** Send the model a *system prompt* (a neutral senior equity analyst
-   that must call all four tools first), a *user prompt* (the ticker), and the
-   **tool schemas**.
-2. **The model requests tools** (e.g. `get_stock_price("AAPL")`).
-3. **We execute the tools** in [`tools.py`](tools.py) (yfinance / NewsAPI),
-   capture each result, and feed it back into the conversation.
-4. **Loop** — the model may call more tools or, once it has everything, write the
-   brief. A round cap (`MAX_TOOL_ROUNDS`) guarantees it can't run forever.
-
-Design choices:
-- **The model chooses the tool order** — Python doesn't hardcode it.
-- `run_research()` returns both the markdown report **and** the raw tool data.
-  The web app uses the structured numbers for cards/chart (no hallucinated
-  figures) and parses the markdown for prose. The CLI uses the `run_agent()`
-  wrapper, which returns just the markdown — so the CLI is unaffected.
-- `get_price_history()` powers the chart and is intentionally **not** exposed to
-  the model.
-
----
-
-## 10. Responsible AI / not financial advice
-
-FinSight AI is for **educational and informational purposes only** and is
-deliberately designed *not* to give directive investment advice:
-
-- No "buy" / "sell" / "hold" recommendations and no price predictions.
-- Every brief presents a balanced **bull case** and **bear case** and ends with a
-  neutral verdict containing "Not financial advice."
-- Numbers come directly from data sources; the model marks missing data as `N/A`
-  rather than guessing.
-- The **Data sources & method** and **AI reliability checks** panels make the
-  data lineage transparent.
-
-Market data may be delayed or incomplete. Always verify information from official
-filings and trusted financial sources, and consult a licensed professional before
-making investment decisions.
-
----
-
-## 11. Future improvements
-
-- **RAG over SEC filings** (10-K / 10-Q) for grounded fundamentals.
-- **Earnings call transcript analysis** and sentiment.
-- **PDF export** of the generated brief (markdown export is already supported).
-- **Saved reports** / history of past briefs.
-- **Portfolio comparison** across multiple tickers side by side.
+- **Persistent vector database** (e.g. Chroma/FAISS) instead of in-memory cosine.
+- **SEC filing comparison across years** (risk drift over time).
+- **Earnings call transcript RAG**.
+- **Portfolio comparison** across multiple tickers.
+- **PDF report generation** (markdown export is implemented today).
+- **Authentication / saved reports** per user.
+- **Smarter filing targeting** (locate Item 1A "Risk Factors" before chunking).
 
 ---
 
 ## License / disclaimer
 
-Provided as-is for educational use. Not affiliated with any data provider. Not
-financial advice.
+Provided as-is for educational use. Not affiliated with any data provider or the
+SEC. Not financial advice.
