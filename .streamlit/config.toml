@@ -1,0 +1,12 @@
+# Streamlit theme for FinSight AI — professional light dashboard.
+# (Committed on purpose: this is app config, not secrets.)
+[theme]
+base = "light"
+primaryColor = "#2563eb"
+backgroundColor = "#f5f7fb"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1f2937"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"

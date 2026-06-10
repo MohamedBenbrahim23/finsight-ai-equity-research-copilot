@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(python --version)",
+      "PowerShell(python -m py_compile main.py agent.py tools.py prompts.py report.py)",
+      "PowerShell(if \\($?\\) { \"Compile OK - no syntax errors\" })",
+      "PowerShell(.\\\\.venv\\\\Scripts\\\\python.exe main.py; \"exit code: $LASTEXITCODE\")",
+      "PowerShell(.\\\\.venv\\\\Scripts\\\\python.exe -m py_compile main.py agent.py tools.py prompts.py report.py; if \\($?\\) { \"Compile OK\" }; \"`n--- Project files \\(excluding .venv\\) ---\"; Get-ChildItem -Force -Name | Where-Object { $_ -ne \".venv\" })",
+      "PowerShell($conn = Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue; if \\($conn\\) { \"WARNING: port 8765 still listening \\(pid $\\($conn.OwningProcess\\)\\)\" } else { \"Clean: no lingering server on port 8765\" })"
+    ]
+  }
+}
