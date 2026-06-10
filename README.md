@@ -1,18 +1,11 @@
-# 📈 FinSight AI — Equity Research Copilot
+# FinSight AI — Equity Research Copilot
 
-AI-powered equity research briefs using live market data, financial metrics,
-recent news, analyst sentiment, tool-calling, and **retrieval-augmented
-generation (RAG) over SEC filings**. FinSight AI runs as a polished **Streamlit
-dashboard** and a **command-line tool**, sharing one backend.
+**Live App:** https://finsight-ai-equity-research-copilot-2.streamlit.app/
 
-```bash
-streamlit run app.py      # web dashboard (FinSight AI — Equity Research Copilot)
-python main.py AAPL        # terminal brief (AI Stock Research Agent)
-```
+FinSight AI is an AI-powered equity research copilot that generates analyst-style stock research briefs using live market data, recent news, financial metrics, analyst sentiment, and SEC filing analysis. The app combines **OpenAI tool calling**, financial APIs, interactive Streamlit dashboards, and **RAG over SEC filings** to help users produce structured, source-grounded research summaries.
 
-> ⚠️ **Educational research support only. Not financial advice.** FinSight AI
-> never tells you to buy, sell, or hold, and it does not predict prices. It
-> organizes real data into a balanced, source-grounded brief.
+This project was built to demonstrate how AI engineering can support real finance workflows: gathering market data, retrieving relevant filing sections, analyzing risk factors, and presenting insights in a clean, usable dashboard. It is designed for educational research support and does **not** provide financial advice.
+
 
 ---
 
